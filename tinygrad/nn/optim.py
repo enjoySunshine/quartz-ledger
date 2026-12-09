@@ -136,13 +136,17 @@ def AdamW(params: list[Tensor], lr=0.001, b1=0.9, b2=0.999, eps=1e-8, weight_dec
   - Paper: https://arxiv.org/abs/1711.05101v3
   """
   return LAMB(params, lr, b1, b2, eps, weight_decay, adam=True, device=device, fused=fused)
-def Adam(params: list[Tensor], lr=0.001, b1=0.9, b2=0.999, eps=1e-8, device=None, fused=FUSE_OPTIM):
+def Adam(params: list[Tensor], lr=0.001, b1=0.9, b2=0.999, eps=1e-8, device=None, fused=FUSE_OPTIM,
+         ns_steps=0, ns_coefficients=None):
   """
   Adam optimizer.
 
   - Paper: https://arxiv.org/abs/1412.6980
+  - with `ns_steps` > 0 the Adam direction `m / sqrt(v)` is replaced by its Newton-Schulz orthogonalization,
+    applied independently per parameter tensor (block-wise).
   """
-  return LAMB(params, lr, b1, b2, eps, 0.0, adam=True, device=device, fused=fused)
+  return LAMB(params, lr, b1, b2, eps, 0.0, adam=True, device=device, fused=fused,
+              ns_steps=ns_steps, ns_coefficients=ns_coefficients)
 
 class LAMB(Optimizer):
   """
@@ -150,30 +154,86 @@ class LAMB(Optimizer):
 
   - Paper: https://arxiv.org/abs/1904.00962
   """
-  def __init__(self, params: list[Tensor], lr=0.001, b1=0.9, b2=0.999, eps=1e-6, weight_decay=0.0, adam=False, device=None, fused=FUSE_OPTIM):
+  def __init__(self, params: list[Tensor], lr=0.001, b1=0.9, b2=0.999, eps=1e-6, weight_decay=0.0, adam=False,
+               device=None, fused=FUSE_OPTIM, ns_steps:int=0, ns_coefficients:tuple[float, ...]|None=None):
     if weight_decay < 0: raise ValueError(f"Invalid weight_decay value: {weight_decay}")
     super().__init__(params, lr, device, fused)
     self.b1, self.b2, self.eps, self.wd, self.adam = b1, b2, eps, weight_decay, adam
+    self.ns_steps, self.ns_coefficients = ns_steps, ns_coefficients
     self.b1_t, self.b2_t = (Tensor.ones((1,), dtype=dtypes.float32, device=self.device).is_param_(False) for _ in [b1, b2])
     self.m = self._new_optim_param()
     self.v = self._new_optim_param()
 
-  def _step(self, params:list[Tensor], grads:list[Tensor]) -> tuple[list[Tensor], list[Tensor]]:
+  def _orthogonalize(self, x:Tensor, shape:tuple[int, ...]) -> Tensor:
+    # Newton-Schulz needs at least two dims: run it block-wise on each tensor's own shape, never on the flat
+    # buffer. NS transposes tall blocks internally, so restore the caller's flat/tensor shape afterwards.
+    if self.ns_coefficients is None or self.ns_steps == 0: return x
+    out = x.reshape(shape).newton_schulz(self.ns_steps, self.ns_coefficients)
+    return out.reshape(x.shape)
+
+  def schedule_step(self) -> list[Tensor]:
+    if not TRAINING: raise RuntimeError(
+            f"""TRAINING={TRAINING.value}, TRAINING must be enabled to use the optimizer.
+                - help: Consider using Context(TRAINING=1) before calling Optimizer.step().""")
+    if self.fused:
+      # keep the flat buffers the full length; a missing grad becomes a zero block so its moments stay untouched
+      grads = [t.grad for t in self.params]
+      flat_grad = Tensor.cat(*[g.contiguous().flatten() if g is not None else
+                               Tensor.zeros(self.pos_params[i+1]-self.pos_params[i],
+                                            dtype=self.param_dtype, device=self.device)
+                               for i, g in enumerate(grads)], dim=0)
+      out, extra = self._step([Tensor.cat(*[t.flatten() for t in self.params], dim=0)], [flat_grad],
+                              missing={i for i, g in enumerate(grads) if g is None})
+      updates = [out[0][self.pos_params[i]:self.pos_params[i+1]].reshape(tt.shape)
+                 for i, tt in enumerate(self.params)]
+    else:
+      updates, extra = self._step(self.params, [t.grad for t in self.params])
+    for i, tt in enumerate(self.params): tt.assign(self._apply_update(tt, updates[i]))
+    return extra+self.params+self.buffers
+
+  def _step(self, params:list[Tensor], grads:list[Tensor], missing:set[int]|None=None) -> tuple[list[Tensor], list[Tensor]]:
     ret = []
     self.b1_t *= self.b1
     self.b2_t *= self.b2
-    for i, (t, g) in enumerate(zip(params, grads)):
-      if g.device != self.m[i].device: g = g.contiguous().to(self.m[i].device)
-      self.m[i].assign((self.b1 * self.m[i] + (1.0 - self.b1) * g).cast(self.m[i].dtype))
-      self.v[i].assign((self.b2 * self.v[i] + (1.0 - self.b2) * (g * g)).cast(self.v[i].dtype))
-      m_hat = self.m[i] / (1.0 - self.b1_t)
-      v_hat = self.v[i] / (1.0 - self.b2_t)
-      up = (m_hat / (v_hat.sqrt() + self.eps)).shard_like(t) + self.wd * t.detach()
-      if not self.adam:
-        r1 = t.detach().square().sum().sqrt()
-        r2 = up.square().sum().sqrt()
-        r: Tensor|float = Tensor.where(r1 > 0, Tensor.where(r2 > 0, r1 / r2, 1.0), 1.0)
+    ns_mode = self.ns_coefficients is not None and self.ns_steps > 0
+    missing = missing or set()
+    # fused call passes a single flat param/grad pair; iterate block-wise over the original parameter tensors
+    for i in range(len(self.params) if self.fused else len(params)):
+      if self.fused:
+        # fused path: slice each tensor's block out of the single flat buffers
+        lo, hi = self.pos_params[i], self.pos_params[i+1]
+        t, g = params[0], grads[0]
+        shape, m_i, v_i, block_g = self.params[i].shape, self.m[0][lo:hi], self.v[0][lo:hi], g[lo:hi]
+        if i in missing:
+          # this block received no gradient: a zero block keeps its weight and moments untouched while
+          # preserving the full flat length (Tensor.cat would drop an empty (0,) tensor)
+          ret.append(Tensor.zeros(hi-lo, dtype=self.m[0].dtype, device=self.m[0].device))
+          continue
       else:
-        r = 1.0
-      ret.append((self.lr * r * up).cast(t.dtype))
+        t, g = params[i], grads[i]
+        if g is None:
+          # no gradient for this parameter: moments, second moments and the weight all remain unchanged
+          ret.append(Tensor.zeros(t.shape, dtype=self.m[i].dtype, device=self.m[i].device))
+          continue
+        shape, m_i, v_i, block_g = t.shape, self.m[i], self.v[i], g
+      if block_g.device != m_i.device: block_g = block_g.contiguous().to(m_i.device)
+      new_m = (self.b1 * m_i + (1.0 - self.b1) * block_g).cast(m_i.dtype)
+      new_v = (self.b2 * v_i + (1.0 - self.b2) * (block_g * block_g)).cast(v_i.dtype)
+      m_i.assign(new_m)
+      v_i.assign(new_v)
+      if ns_mode:
+        # orthogonalize block-wise: each block keeps its own tensor shape, the flat buffer is never reshaped whole
+        up = self._orthogonalize(new_m / (new_v.sqrt() + self.eps), shape)
+      else:
+        m_hat = new_m / (1.0 - self.b1_t)
+        v_hat = new_v / (1.0 - self.b2_t)
+        up = (m_hat / (v_hat.sqrt() + self.eps)).shard_like(t) + self.wd * t.detach()
+        if not self.adam:
+          r1 = t.detach().square().sum().sqrt()
+          r2 = up.square().sum().sqrt()
+          r:Tensor|float = Tensor.where(r1 > 0, Tensor.where(r2 > 0, r1 / r2, 1.0), 1.0)
+          up = r * up
+      up = up.reshape(m_i.shape) if not self.fused else up.reshape(-1)
+      ret.append((self.lr * up).cast(t.dtype))
+    if self.fused: ret = [Tensor.cat(*ret, dim=0)]
     return ret, [self.b1_t, self.b2_t] + self.m + self.v

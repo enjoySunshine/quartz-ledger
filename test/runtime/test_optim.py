@@ -85,6 +85,69 @@ class TestOptim(unittest.TestCase):
     with Context(TRAINING=1):
       optimizer.step()
 
+  def test_adam_newton_schulz_blockwise(self):
+    # NS-Adam orthogonalizes the m/sqrt(v) direction per parameter block, in both fused and unfused form
+    coeffs = (3.4445, -4.775, 2.0315)
+    def make():
+      weight = Tensor([0.2,-0.4,0.6,0.1,-0.3,0.5,0.7,-0.2]).reshape(4,2)
+      other = Tensor([0.3,-0.2,0.4,0.1,-0.5,0.6,0.2,-0.1,0.4]).reshape(3,3)
+      return weight, other
+    def drive(fused, drop):
+      weight, other = make()
+      opt = Adam([weight, other], lr=0.01, b1=0.9, b2=0.95, eps=1e-8, fused=fused,
+                 ns_steps=5, ns_coefficients=coeffs)
+      for i, scale in enumerate((0.5, -0.25)):
+        loss = ((weight*weight).mean() + (other*other).mean()) * (1+scale)
+        opt.zero_grad(); loss.backward()
+        if drop and i == 1: other.grad = None
+        opt.step()
+      moment = np.concatenate([np.reshape(t.numpy(), -1) for t in opt.m])
+      second = np.concatenate([np.reshape(t.numpy(), -1) for t in opt.v])
+      return weight.numpy(), other.numpy(), moment, second, opt
+
+    # single step values must be reproducible on their own
+    w1, o1 = make()
+    opt1 = Adam([w1, o1], lr=0.01, b1=0.9, b2=0.95, ns_steps=5, ns_coefficients=coeffs)
+    (((w1*w1).mean()+(o1*o1).mean())*1.5).backward(); opt1.step()
+    np.testing.assert_allclose(np.reshape(w1.numpy(), -1)[0], 0.196375, atol=1e-6)
+    np.testing.assert_allclose(np.reshape(o1.numpy(), -1)[0], 0.297679, atol=1.5e-6)
+
+    w_split, o_split, m_split, v_split, opt_split = drive(False, False)
+    w_flat, o_flat, m_flat, v_flat, opt_flat = drive(True, False)
+    # fused and unfused keep identical weights and moments
+    np.testing.assert_allclose(w_split, w_flat, atol=2e-6)
+    np.testing.assert_allclose(o_split, o_flat, atol=2e-6)
+    np.testing.assert_allclose(m_split, m_flat, atol=2e-6)
+    np.testing.assert_allclose(v_split, v_flat, atol=2e-6)
+    self.assertEqual(m_split.size, 17)
+    np.testing.assert_allclose(np.reshape(w_split, -1)[0], 0.192786, atol=1e-6)
+    np.testing.assert_allclose(np.reshape(o_split, -1)[1], -0.195563, atol=1e-6)
+    np.testing.assert_allclose(m_split[0], 0.010432, atol=1e-6)
+    np.testing.assert_allclose(m_split[8], 0.013961, atol=1e-6)
+    np.testing.assert_allclose(v_split[8], 0.000598, atol=1e-6)
+
+    # a block without a gradient keeps its weight and both moments; the flat buffer keeps its full length
+    w_miss, o_miss, m_miss, v_miss, opt_miss = drive(True, True)
+    self.assertEqual(m_miss.size, 17)
+    np.testing.assert_allclose(np.reshape(o_miss, -1)[0], 0.297679, atol=1.5e-6)
+    np.testing.assert_allclose(np.reshape(o_miss, -1)[1], -0.197678, atol=1.5e-6)
+    np.testing.assert_allclose(m_miss[8], 0.010000, atol=1e-7)
+    np.testing.assert_allclose(v_miss[8], 0.000500, atol=1e-7)
+    np.testing.assert_allclose(np.reshape(w_miss, -1)[0], 0.192786, atol=1e-6)
+    np.testing.assert_allclose(m_miss[0], 0.010432, atol=1e-6)
+
+    # the single flat first moment is orthogonalized block-wise, not by reshaping all 17 values as one matrix
+    def flat_ns(opt):
+      parts = [opt.m[0][opt.pos_params[i]:opt.pos_params[i+1]].reshape(tt.shape)
+               .newton_schulz(5, coeffs).reshape(-1) for i, tt in enumerate(opt.params)]
+      return np.reshape(Tensor.cat(*parts, dim=0).numpy(), -1)
+    ns_flat = flat_ns(opt_flat)
+    ns_a = np.reshape(opt_split.m[0].newton_schulz(5, coeffs).numpy(), -1)
+    ns_b = np.reshape(opt_split.m[1].newton_schulz(5, coeffs).numpy(), -1)
+    np.testing.assert_allclose(ns_flat, np.concatenate([ns_a, ns_b]), atol=2e-6)
+    np.testing.assert_allclose(ns_flat[0], 0.007310, atol=1e-6)
+    np.testing.assert_allclose(ns_flat[8], 0.805017, atol=1.5e-6)
+
   def test_lamb_cpu_offload(self):
     # test that LAMB works when optimizer params (m, v, b1_t, b2_t) are moved to CPU
     t = Tensor(x_init.copy())
